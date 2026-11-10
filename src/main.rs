@@ -128,10 +128,10 @@ impl ApplicationHandler for App {
             .expect("failed to create window");
 
         let webview = WebViewBuilder::new()
-            .with_html(HTML)
-            .expect("failed to load browser UI")
-            .build(&window)
-            .expect("failed to create webview");
+    .with_html(HTML)
+    .build(&window)
+    .expect("failed to create webview");
+
 
         self.window = Some(window);
         self._webview = Some(webview);
