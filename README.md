@@ -1,5 +1,5 @@
 
-# 🦆 Quackon Browser
+# 🦀 Quackon Browser
 
 ### *Written in Rust. No RAM for breakfast.*
 
