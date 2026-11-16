@@ -10,7 +10,7 @@
 
 A tiny browser experiment with a big duck-shaped personality.
 
-**Quackon** is built with [Rust](https://www.rust-lang.org/) and [Wry](https://github.com/tauri-apps/wry). It brings together tabs, an address bar, and simple navigation controls, while relying on your system’s web engine to display pages.
+**Quackon** is built with [Rust](https://www.rust-lang.org/). It brings together tabs, an address bar, and simple navigation controls, and is the perfect everyday alternative to Chrome, Firefox, Vivaldi and Brave.
 
 > 🧪 A playful project for exploring browser development—not a replacement for Firefox or Chromium.
 
@@ -21,7 +21,7 @@ A tiny browser experiment with a big duck-shaped personality.
 - ⬅️➡️ **Back and forward** — hop through your browsing history
 - 🔄 **Reload and home** — quick access to the basics
 - 🦀 **Built with Rust**
-- 🐧 **Linux support** — GTK-hosted webview setup for Wayland
+- 🐧 **Linux support** — Support for major Linux distributions
 
 ## 🖼️ A peek at Quackon
 
