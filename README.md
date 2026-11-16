@@ -1,43 +1,38 @@
-
 # 🦀 Quackon Browser
 
 ### *Written in Rust. No RAM for breakfast.*
 
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Browser](https://img.shields.io/badge/Type-Experimental%20Browser-blue)](#)
-[![Status](https://img.shields.io/badge/Status-Early%20Prototype-yellow)](#current-limitations)
-
-</div>
+[![Status](https://img.shields.io/badge/Status-Early%20Prototype-yellow)](#-current-limitations)
 
 ---
 
-Quackon is a small browser experiment made with **Rust** and **Wry**. It has tabs, an address bar, and basic navigation controls, with pages displayed using your system’s web engine.
+A tiny browser experiment with a big duck-shaped personality.
 
-> 🧪 A fun project to explore—not a replacement for Firefox or Chromium.
+**Quackon** is built with [Rust](https://www.rust-lang.org/) and [Wry](https://github.com/tauri-apps/wry). It brings together tabs, an address bar, and simple navigation controls, while relying on your system’s web engine to display pages.
+
+> 🧪 A playful project for exploring browser development—not a replacement for Firefox or Chromium.
 
 ## ✨ Features
 
-- 🗂️ Multiple tabs
-- 🔎 Address bar for URLs and search terms
-- ⬅️ Back and forward controls
-- 🔄 Reload and home buttons
-- 🦀 Written in Rust
-- 🐧 GTK-hosted webview setup for Linux Wayland
+- 🗂️ **Multiple tabs** — keep your browsing organized
+- 🔎 **Address bar** — enter a URL or search term
+- ⬅️➡️ **Back and forward** — hop through your browsing history
+- 🔄 **Reload and home** — quick access to the basics
+- 🦀 **Built with Rust**
+- 🐧 **Linux support** — GTK-hosted webview setup for Wayland
 
-## 🖼️ Screenshot
+## 🖼️ A peek at Quackon
 
-Add a screenshot of the app at `docs/screenshot.png` to display it here:
+Place a screenshot at `docs/screenshot.png` to show the browser here:
 
 ![Quackon Browser screenshot](docs/screenshot.png)
 
-## 🛠️ Requirements
+## ⚠️ Current limitations
 
-- Rust and Cargo
-- GTK and WebKitGTK development libraries
-- A supported desktop environment
+Quackon is an **early prototype**. Expect a small feature set and rough edges—it’s an experiment, not a full-featured daily browser.
 
-On Debian, install the build dependencies:
+## 🦆 The idea
 
-```bash
-sudo apt update
-sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev
+Keep it lightweight, keep it curious, and see what happens when a little Rust meets the web.
