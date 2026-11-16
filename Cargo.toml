@@ -1,9 +1,0 @@
-[package]
-name = "Quackon-Browser"
-version = "0.0.1"
-edition = "2024"
-
-[dependencies]
-tao = "0.30"
-gtk = "0.18"
-wry = "0.54"
