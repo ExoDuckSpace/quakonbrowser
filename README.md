@@ -1,6 +1,8 @@
 # 🦀 Quackon Browser
+<br>
+  
+[![Website](https://img.shields.io/badge/🌍%20Website-1f6feb?style=for-the-badge)](https://dev.exoduck.space/quakon-browser/)
 
-### *Written in Rust. No RAM for breakfast.*
 
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Browser](https://img.shields.io/badge/Type-Experimental%20Browser-blue)](#)
