@@ -4,6 +4,7 @@
 
   
 [![Website](https://img.shields.io/badge/🌍%20Website-1f6feb?style=for-the-badge)](https://dev.exoduck.space/quakon-browser/)
+[![Download Now](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download-1f6feb?style=for-the-badge)](https://github.com/ExoDuckSpace/quakonbrowser/releases/tag/v0.9.0)
 </br>
 
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
