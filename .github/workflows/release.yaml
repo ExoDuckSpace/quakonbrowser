@@ -47,7 +47,7 @@ jobs:
           Copy-Item "target/release/quackon.exe" `
             "dist/quackon-Windows.exe"
           Compress-Archive `
-            -Path "dist/YOUR_BINARY_NAME-Windows.exe" `
+            -Path "dist/quackon-Windows.exe" `
             -DestinationPath "dist/quackon-Windows.zip"
 
       - name: Upload packaged binary
