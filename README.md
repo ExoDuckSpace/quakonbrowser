@@ -1,42 +1,42 @@
-# Quakon
+# 🦀 Quackon Browser
+<div align="center">
+<br>
 
-A lightweight Rust browser for the normal web.
+  
+[![Website](https://img.shields.io/badge/🌍%20Website-1f6feb?style=for-the-badge)](https://dev.exoduck.space/quakon-browser/)
+</br>
 
-Quakon wraps the platform's own web engine (WebKitGTK on Linux, WebView2 on
-Windows, WKWebView on macOS) in a small Rust shell. You get a real browser with
-real page rendering, plus Quakon's own chrome: address bar, search-engine
-resolution, history, bookmarks, downloads, and internal pages.
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Browser](https://img.shields.io/badge/Type-Experimental%20Browser-blue)](#)
+[![Status](https://img.shields.io/badge/Status-Early%20Prototype-yellow)](#-current-limitations)
 
-## Status
+---
 
-Rebuilt from the recovered blueprint of the original project. The original
-source was lost; see [RECOVERY-REPORT.md](RECOVERY-REPORT.md) for the full
-forensics and [BUILD.md](BUILD.md) for build instructions.
+A tiny browser experiment with a big duck-shaped personality.
 
-It builds and runs: `cargo build`, `cargo test` (39 tests), and it loads real
-websites and records them in history.
+**Quackon** is built with [Rust](https://www.rust-lang.org/). It brings together tabs, an address bar, and simple navigation controls, and is the perfect everyday alternative to Chrome, Firefox, Vivaldi and Brave.
 
-## Features
+> 🧪 A playful project for exploring browser development—not a replacement for Firefox or Chromium.
 
-- **Normal web** — real HTML/CSS/JS via the system engine
-- **Address bar** — knows URLs from search phrases (`example.com` vs `rust browser`)
-- **Search engines** — DuckDuckGo, Google, Brave, Startpage
-- **Internal pages** — `quakon://home`, `quakon://history`, `quakon://bookmarks`,
-  `quakon://downloads`, `quakon://settings`
-- **Persistent history and bookmarks** — JSON on disk, atomic writes, saved
-  after every navigation
-- **Downloads** — finished downloads are listed on `quakon://downloads`
-- **Devtools** — enabled for development builds
+## ✨ Features
 
-## Quick start
+- 🗂️ **Multiple tabs** — keep your browsing organized
+- 🔎 **Address bar** — enter a URL or search term
+- ⬅️➡️ **Back and forward** — hop through your browsing history
+- 🔄 **Reload and home** — quick access to the basics
+- 🦀 **Built with Rust**
+- 🐧 **Linux support** — Support for major Linux distributions
 
-```bash
-sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev build-essential pkg-config
-cargo run
-```
+## 🖼️ A peek at Quackon
 
-## Not included
+Place a screenshot at `docs/screenshot.png` to show the browser here:
 
-The planned "own internet" / anonymity network. It was never implemented in the
-original, and it is a separate research project from the browser. Nothing in this
-codebase depends on it.
+![Quackon Browser screenshot](docs/screenshot.png)
+
+## ⚠️ Current limitations
+
+Quackon is an **early prototype**. Expect a small feature set and rough edges—it’s an experiment, not a full-featured daily browser.
+
+## 🦆 The idea
+
+Keep it lightweight, keep it curious, and see what happens when a little Rust meets the web.
