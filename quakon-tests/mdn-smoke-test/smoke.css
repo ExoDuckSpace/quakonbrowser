@@ -1,0 +1,9 @@
+body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem; }
+h1 { color: #1a1f27; }
+#status { color: #2f7d32; font-weight: 600; }
+ul { padding-left: 1.25rem; }
+.box {
+  width: 120px; height: 60px; margin-top: 1rem;
+  background: linear-gradient(90deg, #f2c14e, #e5484d);
+  border-radius: 8px;
+}

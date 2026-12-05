@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b2130"/>
+      <stop offset="1" stop-color="#0e1117"/>
+    </linearGradient>
+    <linearGradient id="duck" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#ffe07a"/>
+      <stop offset="1" stop-color="#efac28"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f6cf63"/>
+      <stop offset="1" stop-color="#d9941a"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+
+  <!-- Q ring -->
+  <circle cx="116" cy="114" r="68" fill="none" stroke="url(#ring)" stroke-width="16"/>
+  <!-- Q tail -->
+  <path d="M157 155 L207 205" stroke="url(#ring)" stroke-width="16" stroke-linecap="round"/>
+
+  <!-- duck body -->
+  <path d="M74 140 C58 140 46 128 46 113 C46 96 59 82 76 82
+           C86 82 95 86 101 93 L101 87 C101 70 114 57 131 57
+           C148 57 161 70 161 87 C161 88 161 90 161 91
+           C168 96 172 104 172 113 C172 128 160 140 144 140 Z"
+        fill="url(#duck)"/>
+  <!-- neck notch to separate head from body -->
+  <path d="M101 92 C97 100 97 110 101 118" fill="none" stroke="#e09a1f" stroke-width="0" opacity="0"/>
+  <!-- beak -->
+  <path d="M160 104 C174 100 188 104 193 112 C188 120 174 124 160 119 Z" fill="#e8892b"/>
+  <path d="M160 112 C172 110 184 112 191 114" fill="none" stroke="#c9701c" stroke-width="2.5" opacity="0.55"/>
+  <!-- eye -->
+  <circle cx="135" cy="88" r="7" fill="#12151a"/>
+  <circle cx="137.5" cy="85.5" r="2.4" fill="#ffffff" opacity="0.9"/>
+</svg>
