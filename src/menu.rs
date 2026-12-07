@@ -1,158 +1,11 @@
 //! The application menu bar and the three-dot "menu" button.
 //!
-//! Both drive the same actions, so the list is defined once here and wired to
-//! whatever the running browser can do.
+//! The menu contents live in `actions.rs` (GTK-free, shared with the Windows
+//! and macOS chrome); this file only draws them with GTK widgets.
 
 use gtk::prelude::*;
 
-/// An action the chrome can perform.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Action {
-    NewTab,
-    CloseTab,
-    ReopenTab,
-    Quit,
-    Settings,
-    History,
-    Bookmarks,
-    Downloads,
-    About,
-    Home,
-    Back,
-    Forward,
-    Reload,
-    FocusAddress,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    FullScreen,
-    ToggleBookmark,
-    DevTools,
-}
-
-impl Action {
-    /// Human label, used by both menus.
-    pub fn label(self) -> &'static str {
-        match self {
-            Action::NewTab => "New Tab",
-            Action::CloseTab => "Close Tab",
-            Action::ReopenTab => "Reopen Closed Tab",
-            Action::Quit => "Quit",
-            Action::Settings => "Settings",
-            Action::History => "History",
-            Action::Bookmarks => "Bookmarks",
-            Action::Downloads => "Downloads",
-            Action::About => "About Quakon",
-            Action::Home => "Home Page",
-            Action::Back => "Back",
-            Action::Forward => "Forward",
-            Action::Reload => "Reload",
-            Action::FocusAddress => "Focus Address Bar",
-            Action::ZoomIn => "Zoom In",
-            Action::ZoomOut => "Zoom Out",
-            Action::ZoomReset => "Actual Size",
-            Action::FullScreen => "Full Screen",
-            Action::ToggleBookmark => "Bookmark This Page",
-            Action::DevTools => "Developer Tools",
-        }
-    }
-
-    /// The keyboard shortcut shown beside the label, if there is one.
-    pub fn shortcut(self) -> Option<&'static str> {
-        Some(match self {
-            Action::NewTab => "Ctrl+T",
-            Action::CloseTab => "Ctrl+W",
-            Action::ReopenTab => "Ctrl+Shift+T",
-            Action::Quit => "Ctrl+Q",
-            Action::Settings => "Ctrl+,",
-            Action::History => "Ctrl+H",
-            Action::Downloads => "Ctrl+J",
-            Action::Home => "Alt+Home",
-            Action::Back => "Alt+←",
-            Action::Forward => "Alt+→",
-            Action::Reload => "Ctrl+R",
-            Action::FocusAddress => "Ctrl+L",
-            Action::ZoomIn => "Ctrl++",
-            Action::ZoomOut => "Ctrl+-",
-            Action::ZoomReset => "Ctrl+0",
-            Action::FullScreen => "F11",
-            Action::ToggleBookmark => "Ctrl+D",
-            Action::DevTools => "F12",
-            _ => return None,
-        })
-    }
-
-    /// A separate group of actions, drawn with a divider between groups.
-    fn group(self) -> u8 {
-        use Action::*;
-        match self {
-            NewTab | CloseTab | ReopenTab | Quit => 0,
-            Back | Forward | Reload | Home | FocusAddress | ToggleBookmark => 1,
-            History | Bookmarks | Downloads => 2,
-            ZoomIn | ZoomOut | ZoomReset | FullScreen | DevTools => 3,
-            Settings | About => 4,
-        }
-    }
-}
-
-/// A top-level menu: its title and the actions it lists.
-pub struct Menu {
-    pub title: &'static str,
-    pub items: &'static [Action],
-}
-
-/// The full menu bar, in display order.
-pub const MENUS: &[Menu] = &[
-    Menu {
-        title: "File",
-        items: &[
-            Action::NewTab,
-            Action::CloseTab,
-            Action::ReopenTab,
-            Action::Quit,
-        ],
-    },
-    Menu {
-        title: "Edit",
-        items: &[
-            Action::FocusAddress,
-            Action::ToggleBookmark,
-            Action::ZoomIn,
-            Action::ZoomOut,
-            Action::ZoomReset,
-        ],
-    },
-    Menu {
-        title: "View",
-        items: &[
-            Action::Reload,
-            Action::FullScreen,
-            Action::DevTools,
-        ],
-    },
-    Menu {
-        title: "Go",
-        items: &[
-            Action::Back,
-            Action::Forward,
-            Action::Home,
-            Action::History,
-            Action::Downloads,
-        ],
-    },
-    Menu {
-        title: "Tabs",
-        items: &[Action::NewTab, Action::CloseTab, Action::ReopenTab],
-    },
-    Menu {
-        title: "Bookmarks",
-        items: &[Action::ToggleBookmark, Action::Bookmarks],
-    },
-    Menu {
-        title: "Tools",
-        items: &[Action::Settings, Action::About],
-    },
-];
+pub use crate::actions::{Action, MENUS};
 
 /// Build the menu bar.
 ///
@@ -257,15 +110,7 @@ where
 
     // The three-dot menu carries the everyday items only; the full menu bar has
     // everything.
-    for action in [
-        Action::NewTab,
-        Action::CloseTab,
-        Action::History,
-        Action::Bookmarks,
-        Action::Downloads,
-        Action::Settings,
-        Action::About,
-    ] {
+    for action in crate::actions::COMPACT_MENU {
         if last_group.is_some_and(|group| group != action.group()) {
             let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
             separator.style_context().add_class("menu-divider");
@@ -275,9 +120,9 @@ where
 
         let on_action = std::rc::Rc::clone(&on_action);
         let closer = popover.clone();
-        let row = popover_row(action, move || {
+        let row = popover_row(*action, move || {
             closer.popdown();
-            on_action(action);
+            on_action(*action);
         });
         list.pack_start(&row, false, false, 0);
     }

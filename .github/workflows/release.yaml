@@ -4,14 +4,37 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version, for example v1.0.0"
-        required: true
+        description: "Optional version override (e.g. v1.0.0). Leave empty to use the version in Cargo.toml."
+        required: false
         type: string
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Resolve version from Cargo.toml
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            version="$INPUT_VERSION"
+          else
+            version="v$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $version"
+
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -41,6 +64,12 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      # The tests need no display, and running them on every matrix OS is the
+      # only place the macOS and Windows code paths are compiled and executed
+      # for real rather than type-checked.
+      - name: Run tests
+        run: cargo test --locked
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -74,7 +103,7 @@ jobs:
 
   release:
     name: Create GitHub Release
-    needs: build
+    needs: [build, version]
     runs-on: ubuntu-latest
 
     steps:
@@ -88,7 +117,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.version }}
-          name: ${{ inputs.version }}
+          tag_name: ${{ needs.version.outputs.version }}
+          name: ${{ needs.version.outputs.version }}
           generate_release_notes: true
           files: dist/*

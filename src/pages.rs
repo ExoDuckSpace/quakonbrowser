@@ -3,9 +3,10 @@
 
 use crate::state::{self, NewTabPage};
 use crate::storage::{format_bytes, timestamp_label, Store};
+use crate::update::{self, Status};
 
 /// Version string shown in the footer and on the About page.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = update::CURRENT;
 
 /// The Quakon wordmark, drawn inline so the pages need no external assets.
 const LOGO: &str = r##"<svg class="mark" viewBox="0 0 256 256" width="30" height="30" aria-hidden="true">
@@ -225,6 +226,45 @@ button.danger:hover, a.button.danger:hover { border-color: var(--danger); }
 .card h3 { margin: 0 0 6px; font-size: 15px; }
 .card p { margin: 0; color: var(--muted); font-size: 13.5px; }
 
+/* --- updates --- */
+.update-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.update-head h3 { margin: 0; }
+.badge {
+  font-size: 11px; font-weight: 700; letter-spacing: .04em;
+  text-transform: uppercase; padding: 3px 8px; border-radius: 999px;
+}
+.badge.ok { background: color-mix(in srgb, var(--ok) 18%, var(--panel)); color: var(--ok); }
+.badge.new { background: color-mix(in srgb, var(--accent) 20%, var(--panel)); color: var(--accent); }
+.badge.bad { background: color-mix(in srgb, var(--danger) 18%, var(--panel)); color: var(--danger); }
+.badge.quiet { background: var(--panel-2); color: var(--muted); }
+.update-note { margin: 10px 0 0 !important; }
+.progress { height: 8px; border-radius: 999px; background: var(--bg-2); overflow: hidden; margin: 12px 0 6px; }
+.progress > span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.progress-label { color: var(--muted); font-size: 12.5px; }
+ul.assets { list-style: none; margin: 14px 0 0; padding: 0; }
+ul.assets li {
+  border: 1px solid var(--edge); border-radius: 9px; margin-bottom: 8px;
+  background: var(--bg-2);
+}
+ul.assets label {
+  display: flex; gap: 12px; align-items: center; padding: 11px 14px; cursor: pointer;
+}
+ul.assets input { accent-color: var(--accent); flex: none; }
+ul.assets .asset-name { font-weight: 600; font-size: 13.5px; }
+ul.assets .asset-meta { margin-left: auto; color: var(--muted); font-size: 12.5px; flex: none; }
+ul.assets .asset-kind {
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  padding: 2px 7px; border-radius: 999px; flex: none;
+}
+details.notes { margin-top: 14px; }
+details.notes summary { color: var(--muted); cursor: pointer; font-size: 13.5px; }
+pre.notes-body {
+  white-space: pre-wrap; word-break: break-word; margin: 10px 0 0;
+  background: var(--bg-2); border: 1px solid var(--edge); border-radius: 9px;
+  padding: 12px 14px; font-size: 12.5px; color: var(--muted); max-height: 260px; overflow: auto;
+}
+
 /* --- about --- */
 .about-hero { display: flex; gap: 20px; align-items: center; margin-bottom: 28px; }
 .about-hero .mark { width: 76px; height: 76px; border-radius: 18px; flex: none; box-shadow: var(--shadow); }
@@ -264,6 +304,8 @@ pub struct PageData {
     pub tabs: usize,
     /// Set when the page was reached by an action that should be confirmed.
     pub notice: Option<String>,
+    /// Where the release check stands.
+    pub update: update::State,
 }
 
 /// Render the page for `route` (e.g. `"quakon://history"`).
@@ -377,7 +419,7 @@ pub fn apply_settings_query(store: &mut Store, query: &str) -> bool {
 
 /// Decode an `application/x-www-form-urlencoded` value: `+` is a space and
 /// `%XX` escapes are resolved.
-fn decode_form_value(value: &str) -> String {
+pub fn decode_form_value(value: &str) -> String {
     let spaced = value.replace('+', " ");
     percent_encoding::percent_decode_str(&spaced)
         .decode_utf8_lossy()
@@ -660,9 +702,218 @@ fn settings(data: &PageData) -> String {
 {search}{appearance}{privacy}\
 <div class=\"actions\"><button type=\"submit\">Save settings</button>\
 <a class=\"button ghost\" href=\"{home}\">Cancel</a></div></form>\
+<h2>Updates</h2>{updates}\
 <h2>Your data</h2>{data_cards}",
         home = state::INTERNAL_HOME,
+        updates = update_card(&data.update),
         data_cards = data_cards(data),
+    )
+}
+
+/// How often a settings page reloads while a check or download runs.
+const POLL_SECONDS: u32 = 2;
+
+/// The update card on the settings page.
+///
+/// The page is server-rendered HTML with no scripts, so every action is an
+/// ordinary link: checking, downloading the chosen asset, installing and
+/// starting the new version. The install button is a link rather than a form
+/// because it carries no data beyond which release the cached state holds.
+fn update_card(state: &update::State) -> String {
+    let current = VERSION;
+
+    let (badge, headline, note) = match &state.status {
+        Status::Idle => (
+            "quiet",
+            "Not checked yet".to_string(),
+            "Quakon checks for a newer release when you open this page.".to_string(),
+        ),
+        Status::Checking => (
+            "quiet",
+            "Checking…".to_string(),
+            "Asking GitHub for the latest release.".to_string(),
+        ),
+        Status::Failed { error, release } => (
+            "bad",
+            "Check failed".to_string(),
+            match release {
+                Some(_) => format!("{}. The packages below are still available.", esc(error)),
+                None => esc(error),
+            },
+        ),
+        Status::UpToDate(release) => (
+            "ok",
+            "Up to date".to_string(),
+            format!(
+                "Quakon {current} is the newest release ({latest}).",
+                latest = esc(release.version())
+            ),
+        ),
+        Status::Available(release) => (
+            "new",
+            format!("Version {} is available", esc(release.version())),
+            format!(
+                "You have {current}. Pick the package for this machine and download it.",
+            ),
+        ),
+        Status::Downloading { asset, received, .. } => {
+            let percent = received
+                .saturating_mul(100)
+                .checked_div(asset.size)
+                .unwrap_or(0)
+                .min(100);
+            return format!(
+                "<div class=\"card\"><div class=\"update-head\">\
+<h3>Downloading</h3><span class=\"badge new\">in progress</span></div>\
+<p class=\"update-note\">{name} · {done} of {total}</p>\
+<div class=\"progress\"><span style=\"width:{percent}%\"></span></div>\
+<p class=\"progress-label\">{percent}% — this page reloads itself when the download finishes.</p></div>",
+                name = esc(&asset.name),
+                done = format_bytes(*received),
+                total = format_bytes(asset.size),
+            );
+        }
+        Status::Downloaded { asset, path, .. } => return downloaded_card(asset, path, None),
+        Status::InstallFailed {
+            asset,
+            path,
+            error,
+            release,
+        } => {
+            return downloaded_card(
+                asset,
+                path,
+                Some(&format!(
+                    "Could not install {version}: {error}",
+                    version = release.version()
+                )),
+            );
+        }
+        Status::Installed { release } => (
+            "ok",
+            "Update installed".to_string(),
+            format!(
+                "Quakon {} is in place. Quit and start Quakon again to use it.",
+                esc(release.version())
+            ),
+        ),
+    };
+
+    let mut actions = String::new();
+    match &state.status {
+        Status::Checking | Status::Downloading { .. } => {}
+        Status::Available(release) => {
+            actions.push_str(&assets_form(release));
+        }
+        _ => {
+            actions.push_str(
+                "<div class=\"actions\">\
+<a class=\"button ghost\" href=\"quakon://settings?check=1\">Check again</a></div>",
+            );
+        }
+    }
+
+    let notes = match &state.status {
+        Status::Available(release) | Status::UpToDate(release) => release_notes(release),
+        _ => String::new(),
+    };
+
+    format!(
+        "<div class=\"card\"><div class=\"update-head\">\
+<h3>{headline}</h3><span class=\"badge {badge}\">\
+{badge_text}</span></div>\
+<p class=\"update-note\">{note}</p>{actions}{notes}</div>",
+        badge_text = badge_label(badge),
+    )
+}
+
+fn badge_label(class: &str) -> &'static str {
+    match class {
+        "ok" => "up to date",
+        "new" => "new release",
+        "bad" => "problem",
+        _ => "pending",
+    }
+}
+
+/// The package list with a Download button, for an available release.
+fn assets_form(release: &update::Release) -> String {
+    if release.assets.is_empty() {
+        return format!(
+            "<p class=\"update-note\">This release has no downloadable packages. \
+See <a href=\"{url}\">the release page</a>.</p>",
+            url = esc(&release.html_url),
+        );
+    }
+
+    let preselected = update::default_asset(release).map(|asset| asset.name.clone());
+
+    let mut items = String::new();
+    for asset in &release.assets {
+        let checked = if Some(&asset.name) == preselected.as_ref() {
+            " checked"
+        } else {
+            ""
+        };
+        items.push_str(&format!(
+            "<li><label><input type=\"radio\" name=\"asset\" value=\"{name}\"{checked}>\
+<span class=\"asset-name\">{name}</span>\
+<span class=\"asset-kind\">{kind}</span>\
+<span class=\"asset-meta\">{size}</span></label></li>",
+            name = esc(&asset.name),
+            kind = asset.kind(),
+            size = format_bytes(asset.size),
+        ));
+    }
+
+    format!(
+        "<form method=\"get\" action=\"quakon://settings\">\
+<p class=\"update-note\">Packages in this release:</p>\
+<ul class=\"assets\">{items}</ul>\
+<div class=\"actions\"><button type=\"submit\">Download selected</button>\
+<a class=\"button ghost\" href=\"{url}\">Release page</a></div></form>",
+        url = esc(&release.html_url),
+    )
+}
+
+/// A finished download: install it, or explain where it landed.
+fn downloaded_card(asset: &update::Asset, path: &std::path::Path, error: Option<&str>) -> String {
+    let installable = update::is_installable(path);
+    let problem = match error {
+        Some(text) => format!("<p class=\"update-note\"><span class=\"badge bad\">failed</span> {}</p>", esc(text)),
+        None => String::new(),
+    };
+
+    let action = if installable {
+        "<a class=\"button\" href=\"quakon://settings?install=1\">Install and restart</a>".to_string()
+    } else {
+        format!(
+            "<p class=\"update-note\">Quakon cannot replace itself here. The download is at \
+<code>{}</code> — move it over your current Quakon to finish.</p>",
+            esc(&path.display().to_string())
+        )
+    };
+
+    format!(
+        "<div class=\"card\"><div class=\"update-head\"><h3>Downloaded {name}</h3>\
+<span class=\"badge ok\">ready</span></div>\
+<p class=\"update-note\">{size}, at <code>{path}</code>.</p>{problem}\
+<div class=\"actions\">{action}</div></div>",
+        name = esc(&asset.name),
+        size = format_bytes(asset.size),
+        path = esc(&path.display().to_string()),
+    )
+}
+
+fn release_notes(release: &update::Release) -> String {
+    let body = release.title();
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    format!(
+        "<details class=\"notes\"><summary>Release notes</summary>\
+<pre class=\"notes-body\">{body}</pre></details>",
+        body = esc(body),
     )
 }
 
@@ -813,11 +1064,22 @@ fn engine_name() -> &'static str {
     }
 }
 
-fn shell(route: &str, title: &str, body: &str, _data: &PageData) -> String {
+fn shell(route: &str, title: &str, body: &str, data: &PageData) -> String {
+    // The internal pages carry no scripts, so a check or download in flight
+    // is polled by reloading the document. The settings page is the only one
+    // that shows update state, so only it needs the tag.
+    let poll = if route.eq_ignore_ascii_case(state::INTERNAL_SETTINGS)
+        && data.update.status.is_busy()
+    {
+        format!("<meta http-equiv=\"refresh\" content=\"{POLL_SECONDS}\">")
+    } else {
+        String::new()
+    };
+
     format!(
         "<!doctype html><html lang=\"en\"><head>\
 <meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
-<meta name=\"color-scheme\" content=\"dark\">\
+<meta name=\"color-scheme\" content=\"dark\">{poll}\
 <title>{title} · Quakon</title><style>{style}</style></head>\
 <body>{topbar}<main>{body}</main>\
 <footer>Quakon {version} · <a href=\"{about}\">About</a> · \
@@ -888,6 +1150,7 @@ mod tests {
             downloads: downloads.to_vec(),
             tabs: 1,
             notice: None,
+            update: update::State::default(),
         }
     }
 
@@ -1113,6 +1376,121 @@ mod tests {
     fn shorten_handles_unicode() {
         assert_eq!(shorten("héllo", 10), "héllo");
         assert_eq!(shorten("héllo", 3), "hé…");
+    }
+
+    #[test]
+    fn update_card_offers_the_packages_that_exist() {
+        let release = update::Release {
+            tag_name: "v9.9.9".into(),
+            name: "Quackon v9.9.9 Beta".into(),
+            html_url: "https://example.test/r".into(),
+            prerelease: true,
+            draft: false,
+            published_at: None,
+            assets: vec![
+                update::Asset {
+                    name: "quakon-Linux".into(),
+                    size: 1024,
+                    browser_download_url: "https://example.test/linux".into(),
+                    digest: None,
+                },
+                update::Asset {
+                    name: "quakon-Windows.zip".into(),
+                    size: 2048,
+                    browser_download_url: "https://example.test/win".into(),
+                    digest: None,
+                },
+            ],
+        };
+
+        let store = Store::default();
+        let mut page = data(&store, &[]);
+        page.update = update::State {
+            status: Status::Available(release.clone()),
+            checked_at: 1,
+        };
+        let html = render(state::INTERNAL_SETTINGS, &page);
+
+        // Every package is offered by name, with its size, in a form that
+        // submits the chosen one.
+        assert!(html.contains("9.9.9"), "the version is shown");
+        assert!(html.contains("quakon-Linux"));
+        assert!(html.contains("quakon-Windows.zip"));
+        assert!(html.contains("1.0 KB"));
+        assert!(html.contains("name=\"asset\""));
+        assert!(html.contains("Download selected"));
+
+        // The running platform's own package is preselected.
+        let current = update::platform_asset_name();
+        let preselected = html
+            .split("name=\"asset\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next());
+        assert_eq!(preselected, Some(current));
+    }
+
+    #[test]
+    fn update_card_shows_an_error_and_lets_the_user_retry() {
+        let store = Store::default();
+        let mut page = data(&store, &[]);
+        page.update = update::State {
+            status: Status::Failed {
+                error: "GitHub is down".into(),
+                release: None,
+            },
+            checked_at: 1,
+        };
+        let html = render(state::INTERNAL_SETTINGS, &page);
+        assert!(html.contains("GitHub is down"));
+        assert!(html.contains("check=1"), "a retry link is offered");
+    }
+
+    #[test]
+    fn a_busy_check_makes_the_page_poll_itself() {
+        let store = Store::default();
+        let mut page = data(&store, &[]);
+        page.update = update::State {
+            status: Status::Checking,
+            checked_at: 1,
+        };
+        let html = render(state::INTERNAL_SETTINGS, &page);
+        assert!(html.contains("http-equiv=\"refresh\""));
+
+        // Other pages never poll, and an idle settings page does not either.
+        assert!(!render(state::INTERNAL_HOME, &page).contains("http-equiv"));
+        page.update.status = Status::Idle;
+        assert!(!render(state::INTERNAL_SETTINGS, &page).contains("http-equiv"));
+    }
+
+    #[test]
+    fn an_unwritable_staging_path_explains_where_the_download_landed() {
+        let store = Store::default();
+        let mut page = data(&store, &[]);
+        page.update = update::State {
+            status: Status::Downloaded {
+                release: update::Release {
+                    tag_name: "v9.9.9".into(),
+                    name: "v9.9.9".into(),
+                    html_url: String::new(),
+                    prerelease: true,
+                    draft: false,
+                    published_at: None,
+                    assets: Vec::new(),
+                },
+                asset: update::Asset {
+                    name: "quakon-Linux".into(),
+                    size: 4096,
+                    browser_download_url: String::new(),
+                    digest: None,
+                },
+                path: std::path::PathBuf::from("/home/someone/.local/share/quakon/updates/quakon-Linux.new"),
+            },
+            checked_at: 1,
+        };
+        let html = render(state::INTERNAL_SETTINGS, &page);
+        // The path is not the executable's directory, so no in-place install.
+        assert!(html.contains("cannot replace itself"));
+        assert!(html.contains("quakon-Linux.new"));
     }
 
     #[test]

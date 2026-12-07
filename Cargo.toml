@@ -1,6 +1,6 @@
 [package]
 name = "Quakon"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 rust-version = "1.77"
 description = "Quakon — a lightweight Rust browser for the normal web"
@@ -19,11 +19,35 @@ dirs = "7"
 percent-encoding = "2.3"
 log = "0.4"
 env_logger = "0.11"
+# Checking for and downloading releases. `native-tls` uses the platform's own
+# TLS stack (OpenSSL / SChannel / SecurityFramework), so it adds no C build
+# dependency the way `rustls`'s aws-lc backend would.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# Verifying a downloaded update against the digest GitHub publishes.
+sha2 = "0.10"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # tao's default features include `rwh_06`, which wry's `build()` requires.
 tao = "0.38"
-wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+# `devtools` keeps the F12 action available in release builds too; wry gates
+# `open_devtools` on debug builds or this feature.
+wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The native menu bar. macOS sends ⌘C/⌘V/⌘X/⌘A/⌘Z and ⌘Q through the menu, so
+# without one those keys never reach WKWebView. tao and wry already pull these
+# crates in; naming them here is what makes them importable, and the feature
+# lists are the union of what they need plus NSMenu.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # GTK is Linux-only. Nothing above this line mentions it, so Windows and

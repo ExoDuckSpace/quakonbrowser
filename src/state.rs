@@ -46,7 +46,22 @@ pub const DEFAULT_ENGINE: usize = 0;
 /// Browser-detection sites read the product token that sits where `Chrome/…`
 /// normally does. Naming Quakon there is what makes them report Quakon instead
 /// of the engine underneath. `Mozilla/5.0` and `AppleWebKit` stay because pages
-/// sniff them to choose their layout.
+/// sniff them to choose their layout. The platform token matches the machine we
+/// actually run on: sites that key off it (touch layouts, OS-specific download
+/// pages) should see the truth.
+#[cfg(target_os = "windows")]
+pub const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Quakon/",
+    env!("CARGO_PKG_VERSION")
+);
+
+#[cfg(target_os = "macos")]
+pub const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Quakon/",
+    env!("CARGO_PKG_VERSION")
+);
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub const USER_AGENT: &str = concat!(
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Quakon/",
     env!("CARGO_PKG_VERSION")
@@ -148,11 +163,89 @@ impl NewTabPage {
 }
 
 /// True when `input` is one of our internal routes.
+///
+/// Query strings are ignored, so `quakon://settings?reset=1` still counts.
 pub fn is_internal(input: &str) -> bool {
     let trimmed = input.trim();
+    let route = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
     INTERNAL_ROUTES
         .iter()
-        .any(|route| trimmed.eq_ignore_ascii_case(route))
+        .any(|internal| route.eq_ignore_ascii_case(internal))
+}
+
+/// The URL to actually navigate to when the user asked for `url`.
+///
+/// WebView2 cannot intercept a programmatic navigation to a custom protocol
+/// (`quakon://settings`), but it can intercept `http://quakon.settings` — the
+/// same rewriting wry applies internally, which its handler maps back. Every
+/// other platform navigates to `quakon://` directly.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn native_url(url: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(rest) = url.strip_prefix("quakon://") {
+            return format!("http://quakon.{rest}");
+        }
+    }
+    url.to_string()
+}
+
+/// Turn an engine-reported URL back into the one Quakon uses.
+///
+/// On Windows an internal page reports itself as `http://quakon.settings`, and
+/// that is what `webview.url()` and the address bar would otherwise show.
+/// Normalising it makes `is_internal`, `site_host`, history and bookmarks all
+/// behave exactly as they do on Linux and macOS.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn logical_url(url: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        for scheme in ["http://quakon.", "https://quakon."] {
+            if let Some(rest) = url.strip_prefix(scheme) {
+                return trim_route(&format!("quakon://{rest}"));
+            }
+        }
+    }
+    trim_route(url)
+}
+
+/// Drop the trailing slash engines add to a bare internal route.
+///
+/// `quakon://home/` and `quakon://home` are the same page, and the address bar
+/// should show the shorter form; a query string is left alone.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn trim_route(url: &str) -> String {
+    let Some(rest) = url.strip_prefix("quakon://") else {
+        return url.to_string();
+    };
+    let (path, tail) = match rest.find(['?', '#']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    format!("quakon://{}{tail}", path.trim_end_matches('/'))
+}
+
+/// Rewrite the internal links inside a served page for the current platform.
+///
+/// The pages in `pages.rs` link to `quakon://…`. On Windows those links would
+/// be handed to the shell instead of the browser, so every one is pointed at
+/// the `http://quakon.` form the WebView2 filter intercepts. Doing this at serve
+/// time (rather than in `pages.rs`) keeps the markup natural and the tests
+/// platform-independent.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn native_html(html: String) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        return html.replace("quakon://", "http://quakon.");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        html
+    }
 }
 
 /// Classify user input the way a browser address bar should.
@@ -215,6 +308,7 @@ pub fn display_host(url: &str) -> String {
 /// `https://WWW.Example.com/a` and `https://www.example.com/b` are one site.
 /// Returns `None` for internal pages, blank tabs and anything without a real
 /// host — those have no site to configure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn site_host(url: &str) -> Option<String> {
     if is_internal(url) || !url.contains("://") {
         return None;
@@ -300,6 +394,50 @@ mod tests {
     fn internal_routes_pass_through() {
         assert_eq!(resolve_input("quakon://settings", 0), INTERNAL_SETTINGS);
         assert_eq!(resolve_input("quakon://about", 0), INTERNAL_ABOUT);
+    }
+
+    #[test]
+    fn internal_routes_ignore_query_and_case() {
+        assert!(is_internal("quakon://settings?reset=1"));
+        assert!(is_internal("QUAKON://History"));
+        assert!(!is_internal("quakon://settingsx"));
+        assert!(!is_internal("https://example.com/quakon://history"));
+    }
+
+    #[test]
+    fn native_url_matches_platform() {
+        // Whatever the platform, a normal address is untouched.
+        assert_eq!(native_url("https://example.com/a"), "https://example.com/a");
+        if cfg!(target_os = "windows") {
+            assert_eq!(native_url(INTERNAL_SETTINGS), "http://quakon.settings");
+            assert_eq!(
+                logical_url("http://quakon.settings?clear=1"),
+                "quakon://settings?clear=1"
+            );
+            // WebView2 adds a trailing slash to a bare host.
+            assert_eq!(logical_url("http://quakon.settings/"), INTERNAL_SETTINGS);
+        } else {
+            assert_eq!(native_url(INTERNAL_SETTINGS), INTERNAL_SETTINGS);
+            assert_eq!(logical_url(INTERNAL_SETTINGS), INTERNAL_SETTINGS);
+        }
+        // Round-tripping is lossless on every platform.
+        for route in INTERNAL_ROUTES {
+            assert_eq!(logical_url(&native_url(route)), *route);
+        }
+    }
+
+    #[test]
+    fn logical_url_leaves_the_web_alone() {
+        let url = "https://quakon.example.com/x";
+        assert_eq!(logical_url(url), url);
+    }
+
+    #[test]
+    fn internal_routes_lose_the_trailing_slash() {
+        assert_eq!(trim_route("quakon://home/"), "quakon://home");
+        assert_eq!(trim_route("quakon://home"), "quakon://home");
+        assert_eq!(trim_route("quakon://history/?x=1"), "quakon://history?x=1");
+        assert_eq!(trim_route("https://a.test/"), "https://a.test/");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::menu;
 use crate::pages::{self, DownloadRow, PageData};
 use crate::state;
 use crate::storage::Store;
+use crate::update;
 
 /// Shared application state the chrome and the page callbacks both touch.
 ///
@@ -24,14 +25,25 @@ pub struct Shared {
     /// Number of open tabs, shown on the About page.
     tabs: Mutex<usize>,
     /// One-shot requests from a page or the chrome to the window.
+    ///
+    /// Used by the GTK backend and by tests; the tao backend turns
+    /// `window.open()` into a tab through its own event channel.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     open_tab: Mutex<Option<String>>,
     /// Hosts where the ad blocker is switched off for this session.
     ///
     /// Deliberately not saved: the toggle is meant to be temporary, so a fresh
-    /// start always blocks again.
+    /// start always blocks again. Linux-only: no other engine exposes a content
+    /// filter here, so the portable backend never touches it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     adblock_off: Mutex<Vec<String>>,
+    /// Where the release check and download stand, for the settings page.
+    update: Mutex<update::State>,
+    /// Set when an open settings page should re-fetch itself.
+    reload: Mutex<bool>,
+    /// Wakes the event loop when the reload flag is set, where a backend can.
+    reload_notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
-
 impl Shared {
     pub fn new(store: Store) -> Self {
         Self {
@@ -40,10 +52,14 @@ impl Shared {
             tabs: Mutex::new(1),
             open_tab: Mutex::new(None),
             adblock_off: Mutex::new(Vec::new()),
+            update: Mutex::new(update::State::default()),
+            reload: Mutex::new(false),
+            reload_notify: Mutex::new(None),
         }
     }
 
     /// Is the ad blocker on for `host`?
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn adblock_on(&self, host: &str) -> bool {
         !self
             .adblock_off
@@ -54,6 +70,7 @@ impl Shared {
     }
 
     /// Turn the ad blocker on or off for `host`, for this session only.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_adblock(&self, host: &str, on: bool) {
         let mut off = self.adblock_off.lock().unwrap_or_else(|e| e.into_inner());
         off.retain(|h| h != host);
@@ -84,6 +101,7 @@ impl Shared {
     }
 
     /// Take a pending "open this in a new tab" request, if any.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn take_open_tab(&self) -> Option<String> {
         self.open_tab
             .lock()
@@ -91,6 +109,7 @@ impl Shared {
             .take()
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn request_open_tab(&self, url: String) {
         *self.open_tab.lock().unwrap_or_else(|e| e.into_inner()) = Some(url);
     }
@@ -102,6 +121,7 @@ impl Shared {
             downloads: (*self.lock_downloads()).clone(),
             tabs: *self.tabs.lock().unwrap_or_else(|e| e.into_inner()),
             notice: notice.map(str::to_string),
+            update: self.update_state(),
         }
     }
 
@@ -144,20 +164,236 @@ impl Shared {
             state::NewTabPage::Blank => "about:blank".to_string(),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Updates
+    // -----------------------------------------------------------------------
+
+    /// Take the update lock, ignoring poisoning.
+    pub fn lock_update(&self) -> MutexGuard<'_, update::State> {
+        self.update.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The update state, as the settings page renders it.
+    pub fn update_state(&self) -> update::State {
+        self.lock_update().clone()
+    }
+
+    /// Run a release check on a background thread, then call `after` on it.
+    ///
+    /// The callback runs on the worker, not the UI thread, so it must be
+    /// thread-safe. Each frontend uses it to refresh the settings page from
+    /// wherever that is allowed.
+    pub fn spawn_update_check(self: &Arc<Self>, force: bool, after: impl FnOnce(&Shared) + Send + 'static) {
+        if !self.lock_update().needs_check(force) {
+            return;
+        }
+        *self.lock_update() = update::State {
+            status: update::Status::Checking,
+            checked_at: update::now(),
+        };
+
+        let shared = Arc::clone(self);
+        std::thread::spawn(move || {
+            let result = update::fetch_latest();
+            let mut state = shared.lock_update();
+            let checked_at = update::now();
+            state.checked_at = checked_at;
+            state.status = match result {
+                Ok(release) => {
+                    if update::is_newer(release.version(), update::CURRENT) {
+                        update::Status::Available(release)
+                    } else {
+                        update::Status::UpToDate(release)
+                    }
+                }
+                Err(error) => update::Status::Failed {
+                    error,
+                    release: None,
+                },
+            };
+            drop(state);
+            shared.notify_settings_pages();
+            after(&shared);
+        });
+    }
+
+    /// Ask every open settings page to re-fetch itself.
+    ///
+    /// Two mechanisms, because the frontends differ: the reload flag is polled
+    /// by the GTK timer, and the notifier (when a backend installs one) lets
+    /// the tao/macOS loop be woken straight away.
+    fn notify_settings_pages(&self) {
+        let mut reload = self.reload.lock().unwrap_or_else(|e| e.into_inner());
+        *reload = true;
+        drop(reload);
+
+        let notify = self
+            .reload_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    /// Install the callback that wakes the event loop for a settings reload.
+    ///
+    /// Called once by the tao backend, whose loop sleeps until an event
+    /// arrives; the GTK backend polls [`take_settings_reload`] instead.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn set_reload_notifier(&self, notify: impl Fn() + Send + Sync + 'static) {
+        *self
+            .reload_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(notify));
+    }
+
+    /// Take a pending "reload the settings page" request.
+    ///
+    /// The frontends poll this from their own event loop and reload the view
+    /// when a check or download has moved the state forward.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn take_settings_reload(&self) -> bool {
+        std::mem::take(&mut *self.reload.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The settings page has been served: start a check if one is due.
+    pub fn settings_page_opened(self: &Arc<Self>, force: bool) {
+        self.spawn_update_check(force, |_| {});
+    }
+
+    /// Download `asset` from `release` to the staging path, then call `after`.
+    ///
+    /// `asset` is the *name* rather than the value: it comes from the settings
+    /// form, and the matching asset is looked up in the cached release so the
+    /// page cannot make us download an arbitrary URL.
+    pub fn spawn_update_download(
+        self: &Arc<Self>,
+        asset_name: String,
+        after: impl FnOnce(&Shared) + Send + 'static,
+    ) {
+        let release = {
+            let state = self.lock_update();
+            match state.status.release() {
+                Some(release) => release.clone(),
+                None => return,
+            }
+        };
+        let Some(asset) = update::asset_named(&release, &asset_name).cloned() else {
+            return;
+        };
+
+        *self.lock_update() = update::State {
+            status: update::Status::Downloading {
+                release: release.clone(),
+                asset: asset.clone(),
+                received: 0,
+            },
+            checked_at: update::now(),
+        };
+
+        let shared = Arc::clone(self);
+        std::thread::spawn(move || {
+            let target = update::staging_path(&asset);
+            let progress_shared = Arc::clone(&shared);
+            let progress_release = release.clone();
+            let progress_asset = asset.clone();
+
+            let result = update::download(&asset, &target, move |received| {
+                *progress_shared.lock_update() = update::State {
+                    status: update::Status::Downloading {
+                        release: progress_release.clone(),
+                        asset: progress_asset.clone(),
+                        received,
+                    },
+                    checked_at: update::now(),
+                };
+            });
+
+            let mut state = shared.lock_update();
+            state.checked_at = update::now();
+            state.status = match result {
+                Ok(()) => update::Status::Downloaded {
+                    release,
+                    asset,
+                    path: target,
+                },
+                Err(error) => update::Status::Failed {
+                    error,
+                    release: Some(release),
+                },
+            };
+            drop(state);
+            shared.notify_settings_pages();
+            after(&shared);
+        });
+    }
+
+    /// Replace the running executable with the staged download, then call `after`.
+    ///
+    /// Fast enough to stay on the caller's thread; the frontends call it from
+    /// a menu action or a form submission.
+    pub fn install_update(&self) -> bool {
+        let (release, asset, path) = {
+            let state = self.lock_update();
+            match &state.status {
+                update::Status::Downloaded {
+                    release,
+                    asset,
+                    path,
+                } => (release.clone(), asset.clone(), path.clone()),
+                _ => return false,
+            }
+        };
+
+        match update::install(&path) {
+            Ok(_) => {
+                self.lock_update().status = update::Status::Installed { release };
+                true
+            }
+            Err(error) => {
+                self.lock_update().status = update::Status::InstallFailed {
+                    release,
+                    asset,
+                    path,
+                    error,
+                };
+                false
+            }
+        }
+    }
 }
 
 /// Serve a `quakon://` request: apply any settings submission, then render.
-fn internal_response(uri: &str, shared: &Shared) -> String {
+fn internal_response(uri: &str, shared: &Arc<Shared>) -> String {
     let route = pages::canonical_route(uri);
 
     if route.eq_ignore_ascii_case(state::INTERNAL_SETTINGS) {
+        let mut force = false;
+        let mut asset = None;
+
         if let Some((_, query)) = uri.split_once('?') {
             let query = query.split('#').next().unwrap_or(query);
             let has = |needle: &str| query.split('&').any(|pair| pair == needle);
 
-            if pages::apply_settings_query(&mut shared.lock_store(), query) {
+            // Update actions first: they read fields the settings parser keeps
+            // ignoring, and a download must not be mistaken for a form save.
+            asset = form_value(query, "asset").map(|value| pages::decode_form_value(&value));
+            force = has("check=1");
+
+            if has("install=1") {
+                shared.install_update();
                 shared.save();
             }
+
+            // `install=1` already ran the install above; don't also apply the
+            // settings form, which would re-stage the same asset.
+            if !has("install=1") && pages::apply_settings_query(&mut shared.lock_store(), query) {
+                shared.save();
+            }
+
             if has("clear=1") {
                 return shared.render_page(state::INTERNAL_SETTINGS, Some("History cleared."));
             }
@@ -168,9 +404,23 @@ fn internal_response(uri: &str, shared: &Shared) -> String {
                 );
             }
         }
+
+        // Opening (or reloading) the settings page is what triggers a check.
+        shared.settings_page_opened(force);
+        if let Some(name) = asset {
+            shared.spawn_update_download(name, |_| {});
+        }
     }
 
     shared.render_page(&route, None)
+}
+
+/// The first value for `key` in an `a=1&b=2` query, still percent-encoded.
+fn form_value(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.split('#').next().unwrap_or(value).to_string())
+    })
 }
 
 /// Record a finished download so `quakon://downloads` can list it.
@@ -413,6 +663,10 @@ mod platform {
         adblock::compile();
         log::info!("ad blocker ready: {}", adblock::is_ready());
 
+        // Menu handlers need the tabs and chrome that are built after the menu
+        // bar, so they are installed into this slot once everything exists.
+        type ActionSlot = Rc<RefCell<Option<Box<dyn Fn(menu::Action)>>>>;
+
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_title("Quakon");
         window.set_default_size(1280, 840);
@@ -439,8 +693,7 @@ mod platform {
         // Actions can't be wired yet — they need `tabs`, `shared` and the
         // chrome, which are built below — so the handler is installed through
         // a slot that is filled in before the main loop starts.
-        let actions: Rc<RefCell<Option<Box<dyn Fn(menu::Action)>>>> =
-            Rc::new(RefCell::new(None));
+        let actions: ActionSlot = Rc::new(RefCell::new(None));
         let actions_slot = Rc::clone(&actions);
         let menubar = menu::build_menu_bar(move |action| {
             if let Some(handler) = actions_slot.borrow().as_ref() {
@@ -752,6 +1005,16 @@ mod platform {
                 if let Some(url) = shared.take_open_tab() {
                     let _ = create_tab(&tabs, &shared, &web_context, &url, &chrome);
                 }
+                // A check or download finished: reload every settings tab so
+                // the new state shows. The meta refresh only re-fetches on a
+                // timer, which needlessly stalls the final result.
+                if shared.take_settings_reload() {
+                    for tab in &tabs.borrow().open {
+                        if is_settings_url(&tab.info) {
+                            let _ = tab.webview.reload();
+                        }
+                    }
+                }
                 gtk::glib::ControlFlow::Continue
             });
         }
@@ -952,9 +1215,7 @@ mod platform {
         use gtk::gio::prelude::*;
 
         let source = gtk::gio::SettingsSchemaSource::default()?;
-        if source.lookup(schema, true).is_none() {
-            return None;
-        }
+        source.lookup(schema, true)?;
         let settings = gtk::gio::Settings::new(schema);
         Some(settings.string(key).to_string())
     }
@@ -965,9 +1226,7 @@ mod platform {
         use gtk::gio::prelude::*;
 
         let source = gtk::gio::SettingsSchemaSource::default()?;
-        if source.lookup(schema, true).is_none() {
-            return None;
-        }
+        source.lookup(schema, true)?;
         let settings = gtk::gio::Settings::new(schema);
         Some(settings.int(key))
     }
@@ -1014,10 +1273,7 @@ mod platform {
                 image.style_context().add_class("brand");
                 image
             }
-            Err(_) => {
-                let image = gtk::Image::from_icon_name(Some("web-browser"), gtk::IconSize::Menu);
-                image
-            }
+            Err(_) => gtk::Image::from_icon_name(Some("web-browser"), gtk::IconSize::Menu),
         }
     }
 
@@ -1354,7 +1610,8 @@ mod platform {
         let Some(manager) = view.user_content_manager() else {
             return;
         };
-        let enabled = state::site_host(url).is_none_or(|host| shared.adblock_on(&host));
+        // A URL with no host is not blockable, so leave the ruleset on.
+        let enabled = state::site_host(url).map_or(true, |host| shared.adblock_on(&host));
         if enabled {
             adblock::apply(&manager);
         }
@@ -1367,6 +1624,14 @@ mod platform {
 
     fn load_url(info: &Arc<Mutex<TabInfo>>) -> String {
         info.lock().unwrap().url.clone()
+    }
+
+    /// Is this tab showing the settings page?
+    ///
+    /// Matched on the canonical route rather than the raw URL: the tab may
+    /// hold `quakon://settings?clear=1` or a trailing slash.
+    fn is_settings_url(info: &Arc<Mutex<TabInfo>>) -> bool {
+        pages::canonical_route(&load_url(info)).eq_ignore_ascii_case(state::INTERNAL_SETTINGS)
     }
 
     /// One-letter badge for a tab, taken from its label.
@@ -1569,70 +1834,871 @@ entry.url:focus { border-color: #f2c14e; background: #141a23; }
 
 #[cfg(not(target_os = "linux"))]
 mod platform {
-    use super::*;
-    use tao::event::{Event, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoop};
-    use tao::window::WindowBuilder;
-    use wry::PageLoadEvent;
+    //! The tabbed chrome built on tao + wry.
+    //!
+    //! There is one native window. Inside it, wry child webviews are laid out
+    //! by hand: a fixed-height *chrome* webview at the top that draws the menu
+    //! bar, tab strip, toolbar and address bar, and one page webview per tab
+    //! filling the area below it. Only the active page is visible.
+    //!
+    //! Engine callbacks never touch the browser state directly. They post a
+    //! [`UserEvent`] to the event loop, which performs the work — the same shape
+    //! as the GTK build's idle pump, and it keeps callbacks from re-entering
+    //! a borrowed tab list.
 
-    /// Build the browser window and run the tao event loop.
-    ///
-    /// This backend opens a single window and page view; the tabbed chrome is
-    /// implemented for the GTK backend.
+    use super::*;
+    use crate::actions::Action;
+    use crate::chrome;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use tao::dpi::PhysicalSize;
+    use tao::event::{ElementState, Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+    use tao::window::{Fullscreen, Window, WindowBuilder};
+    use wry::{PageLoadEvent, WebView, WebViewBuilder};
+
+    /// Work handed from a webview callback or the chrome to the event loop.
+    enum UserEvent {
+        Action(Action),
+        Navigate(String),
+        Activate(usize),
+        Close(usize),
+        Menu(bool),
+        FocusPage,
+        Ready,
+        OpenTab(String),
+        Title(usize, String),
+        /// An open settings page should re-fetch itself: a check or download
+        /// moved the update state on.
+        ReloadSettings,
+        Load {
+            id: usize,
+            finished: bool,
+            url: String,
+        },
+    }
+
+    /// One open tab.
+    struct Tab {
+        id: usize,
+        webview: WebView,
+        title: String,
+        /// The page's address, already normalised through
+        /// [`state::logical_url`] so it reads `quakon://settings`, not
+        /// `http://quakon.settings`.
+        url: String,
+    }
+
+    impl Tab {
+        /// What the tab strip shows: the page title, else the host while the
+        /// page is still loading, else a generic label.
+        fn strip_label(&self) -> String {
+            if !self.title.trim().is_empty() {
+                self.title.clone()
+            } else if !self.url.is_empty() && !state::is_internal(&self.url) {
+                state::display_host(&self.url)
+            } else {
+                "New Tab".to_string()
+            }
+        }
+    }
+
+    /// Everything the event loop owns.
+    struct App {
+        shared: Arc<Shared>,
+        window: Rc<Window>,
+        chrome: WebView,
+        /// Shared so every tab shares cookies and sessions. Kept alive for the
+        /// whole run: dropping it would break `quakon://` on macOS.
+        context: Rc<RefCell<wry::WebContext>>,
+        proxy: EventLoopProxy<UserEvent>,
+        tabs: Vec<Tab>,
+        active: Option<usize>,
+        next_id: usize,
+        /// URLs of recently closed tabs, newest last, for "Reopen Closed Tab".
+        closed: Vec<String>,
+        /// A menu is open: the chrome covers the window and pages are hidden.
+        menu_open: bool,
+        fullscreen: bool,
+        zoom: f64,
+        scale: f64,
+        size: PhysicalSize<u32>,
+        modifiers: tao::keyboard::ModifiersState,
+    }
+
+    impl App {
+        fn active_tab(&self) -> Option<&Tab> {
+            self.active
+                .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+        }
+
+        /// Map a native key press to an action.
+        ///
+        /// Mirrors the mapping in `chrome.rs`, for the case where the page view
+        /// does not have focus. Ctrl on Windows, Cmd on macOS — as everywhere
+        /// else in the chrome.
+        fn shortcut_for(&self, event: &tao::event::KeyEvent) -> Option<Action> {
+            use tao::keyboard::{Key, KeyCode};
+
+            let command = if cfg!(target_os = "macos") {
+                self.modifiers.super_key()
+            } else {
+                self.modifiers.control_key()
+            };
+            let alt = self.modifiers.alt_key();
+            let shift = self.modifiers.shift_key();
+
+            match event.physical_key {
+                KeyCode::KeyT if command => {
+                    Some(if shift { Action::ReopenTab } else { Action::NewTab })
+                }
+                KeyCode::KeyW if command => Some(Action::CloseTab),
+                KeyCode::KeyL if command => Some(Action::FocusAddress),
+                KeyCode::KeyR if command => Some(Action::Reload),
+                KeyCode::KeyD if command => Some(Action::ToggleBookmark),
+                KeyCode::KeyH if command => Some(Action::History),
+                KeyCode::KeyJ if command => Some(Action::Downloads),
+                KeyCode::KeyQ if command => Some(Action::Quit),
+                KeyCode::Comma if command => Some(Action::Settings),
+                KeyCode::Equal | KeyCode::NumpadAdd if command => Some(Action::ZoomIn),
+                KeyCode::Minus | KeyCode::NumpadSubtract if command => Some(Action::ZoomOut),
+                KeyCode::Digit0 | KeyCode::Numpad0 if command => Some(Action::ZoomReset),
+                KeyCode::ArrowLeft if alt => Some(Action::Back),
+                KeyCode::ArrowRight if alt => Some(Action::Forward),
+                KeyCode::Home if alt => Some(Action::Home),
+                KeyCode::F11 => Some(Action::FullScreen),
+                KeyCode::F12 => Some(Action::DevTools),
+                _ => match event.logical_key {
+                    Key::F11 => Some(Action::FullScreen),
+                    Key::F12 => Some(Action::DevTools),
+                    _ => None,
+                },
+            }
+        }
+    }
+
+    /// Build the window, the chrome and the first tab, then run the loop.
     pub fn run(shared: Arc<Shared>, start_url: String) -> Result<(), String> {
-        let event_loop = EventLoop::new();
+        let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+        let proxy = event_loop.create_proxy();
+
+        // The update worker runs off the UI thread; this is how it wakes the
+        // loop to reload an open settings page when a check or download lands.
+        {
+            let wake = proxy.clone();
+            shared.set_reload_notifier(move || {
+                let _ = wake.send_event(UserEvent::ReloadSettings);
+            });
+        }
+
+        // macOS only: without the standard Edit menu, ⌘C/⌘V/⌘X/⌘A/⌘Z and ⌘Q
+        // never reach the web view at all. Must come after the event loop
+        // exists (tao sets up the NSApplication) and before any web view.
+        #[cfg(target_os = "macos")]
+        crate::mac_menu::install();
+
         let window = WindowBuilder::new()
             .with_title("Quakon")
             .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 840.0))
+            .with_min_inner_size(tao::dpi::LogicalSize::new(560.0, 360.0))
             .build(&event_loop)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("Could not open a window: {e}"))?;
+        let window = Rc::new(window);
 
-        let shared_proto = Arc::clone(&shared);
-        let shared_title = Arc::clone(&shared);
-        let shared_load = Arc::clone(&shared);
-        let shared_download = Arc::clone(&shared);
+        let scale = window.scale_factor();
+        let size = window.inner_size();
+        let chrome_rect = rect(0, 0, size.width.max(1), chrome_height(scale));
 
-        let webview = wry::WebViewBuilder::new()
-            .with_user_agent(state::USER_AGENT)
-            .with_url(start_url.as_str())
-            .with_devtools(true)
-            .with_custom_protocol("quakon".into(), move |_id, request| {
-                let html = internal_response(&request.uri().to_string(), &shared_proto);
-                wry::http::Response::builder()
-                    .header("Content-Type", "text/html; charset=utf-8")
-                    .body(std::borrow::Cow::<'static, [u8]>::Owned(html.into_bytes()))
-                    .unwrap_or_else(|_| {
-                        wry::http::Response::new(std::borrow::Cow::Borrowed(&[][..]))
-                    })
-            })
-            .with_document_title_changed_handler(move |title| {
-                shared_title.retitle("", &title);
-            })
-            .with_on_page_load_handler(move |event, url| match event {
-                PageLoadEvent::Started => {}
-                PageLoadEvent::Finished => shared_load.record_visit(&url, ""),
-            })
-            .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
-            .with_download_completed_handler(move |url, path, ok| {
-                note_download(&shared_download, url, path, ok);
-            })
-            .build(&window)
-            .map_err(|e| e.to_string())?;
+        let context = Rc::new(RefCell::new(wry::WebContext::new(Some(data_dir()))));
+        let chrome_view = build_chrome(&context, &window, &proxy, &shared, chrome_rect)?;
 
-        let _webview = webview;
-        let shared_loop = Arc::clone(&shared);
+        let app = Rc::new(RefCell::new(App {
+            shared,
+            window,
+            chrome: chrome_view,
+            context,
+            proxy,
+            tabs: Vec::new(),
+            active: None,
+            next_id: 0,
+            closed: Vec::new(),
+            menu_open: false,
+            fullscreen: false,
+            zoom: 1.0,
+            scale,
+            size,
+            modifiers: tao::keyboard::ModifiersState::empty(),
+        }));
+
+        create_tab(&app, &start_url)?;
+        relayout(&app);
 
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
-            if let Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } = event
-            {
-                shared_loop.save();
-                *control_flow = ControlFlow::Exit;
+            match event {
+                Event::WindowEvent { event, .. } => match event {
+                    WindowEvent::CloseRequested => {
+                        app.borrow().shared.save();
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    WindowEvent::Resized(size) => {
+                        app.borrow_mut().size = size;
+                        relayout(&app);
+                    }
+                    WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        let size = app.borrow().window.inner_size();
+                        {
+                            let mut state = app.borrow_mut();
+                            state.scale = scale_factor;
+                            // The new size is applied after this event returns,
+                            // so read the window, not the cached size.
+                            state.size = size;
+                        }
+                        relayout(&app);
+                    }
+                    WindowEvent::ModifiersChanged(modifiers) => {
+                        app.borrow_mut().modifiers = modifiers;
+                    }
+                    WindowEvent::KeyboardInput { event, .. }
+                        if event.state == ElementState::Pressed =>
+                    {
+                        // When no page view holds focus — right after a menu
+                        // closes, say — the keys arrive here instead of in the
+                        // pages' scripts.
+                        let action = app.borrow().shortcut_for(&event);
+                        if let Some(action) = action {
+                            handle(&app, UserEvent::Action(action), control_flow);
+                        }
+                    }
+                    _ => {}
+                },
+                Event::UserEvent(event) => handle(&app, event, control_flow),
+                _ => {}
             }
         })
+    }
+
+    /// Where WebView2 keeps its profile. An explicit path matters on Windows:
+    /// a bundled Quakon often lives in `Program Files`, which is read-only.
+    fn data_dir() -> PathBuf {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("quakon")
+            .join("webview")
+    }
+
+    /// The chrome strip's height, in physical pixels.
+    fn chrome_height(scale: f64) -> u32 {
+        (chrome::HEIGHT * scale).round().max(1.0) as u32
+    }
+
+    /// A physical-pixel rectangle.
+    ///
+    /// Physical pixels are the one unit both backends agree on: WebView2 uses
+    /// them directly and WKWebView converts them with its own scale factor.
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> wry::Rect {
+        wry::Rect {
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(x, y)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
+                width.max(1),
+                height.max(1),
+            )),
+        }
+    }
+
+    /// Per-platform builder tweaks: dark WebView2 so sites get
+    /// `prefers-color-scheme: dark` even before the injected stylesheet runs.
+    #[cfg(windows)]
+    fn platform_tweaks(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_theme(wry::Theme::Dark)
+    }
+
+    #[cfg(not(windows))]
+    fn platform_tweaks(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+        builder
+    }
+
+    /// Answer a `quakon://` request.
+    ///
+    /// The chrome is served from `quakon://chrome`; everything else is an
+    /// internal page. On Windows the page's own `quakon://` links are rewritten
+    /// so the engine intercepts them, since WebView2 hands unknown schemes to
+    /// the shell.
+    fn serve(shared: &Arc<Shared>, uri: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+        let html = if uri.starts_with(chrome::ROUTE) {
+            chrome::html()
+        } else {
+            state::native_html(internal_response(uri, shared))
+        };
+
+        wry::http::Response::builder()
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .body(std::borrow::Cow::Owned(html.into_bytes()))
+            .unwrap_or_else(|_| {
+                wry::http::Response::new(std::borrow::Cow::Borrowed(&[][..]))
+            })
+    }
+
+    /// The chrome webview: the whole strip, plus the menus' IPC.
+    ///
+    /// It shares the tab context, so WebView2 creates one environment for the
+    /// whole app — two environments on the same profile folder are rejected,
+    /// and the default folder may be read-only next to the executable.
+    fn build_chrome(
+        context: &Rc<RefCell<wry::WebContext>>,
+        window: &Window,
+        proxy: &EventLoopProxy<UserEvent>,
+        shared: &Arc<Shared>,
+        bounds: wry::Rect,
+    ) -> Result<WebView, String> {
+        let proto_shared = Arc::clone(shared);
+        let ipc_proxy = proxy.clone();
+
+        let mut context = context.borrow_mut();
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(state::native_url(chrome::ROUTE))
+            .with_custom_protocol("quakon".into(), move |_id, request| {
+                serve(&proto_shared, &request.uri().to_string())
+            })
+            .with_ipc_handler(move |request| {
+                if let Some(event) = parse_ipc(request.body()) {
+                    let _ = ipc_proxy.send_event(event);
+                }
+            })
+            .with_bounds(bounds)
+            .with_visible(true)
+            .with_focused(false);
+
+        let webview = platform_tweaks(builder)
+            .build_as_child(window)
+            .map_err(|e| format!("Could not create the window chrome: {e}"))?;
+        drop(context);
+        Ok(webview)
+    }
+
+    /// Open a new tab, show it, and return its id.
+    fn create_tab(app: &Rc<RefCell<App>>, url: &str) -> Result<usize, String> {
+        let (window, context, proxy, shared, size, scale, id) = {
+            let mut app = app.borrow_mut();
+            let id = app.next_id;
+            app.next_id += 1;
+            (
+                Rc::clone(&app.window),
+                Rc::clone(&app.context),
+                app.proxy.clone(),
+                Arc::clone(&app.shared),
+                app.size,
+                app.scale,
+                id,
+            )
+        };
+
+        let chrome_h = chrome_height(scale);
+        let bounds = rect(
+            0,
+            chrome_h as i32,
+            size.width,
+            size.height.saturating_sub(chrome_h),
+        );
+
+        let proto_shared = Arc::clone(&shared);
+        let ipc_proxy = proxy.clone();
+        let title_proxy = proxy.clone();
+        let load_proxy = proxy.clone();
+        let open_proxy = proxy.clone();
+        let download_shared = Arc::clone(&shared);
+
+        let mut context = context.borrow_mut();
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_user_agent(state::USER_AGENT)
+            .with_devtools(true)
+            .with_initialization_script(chrome::page_script())
+            .with_url(state::native_url(url))
+            .with_custom_protocol("quakon".into(), move |_id, request| {
+                serve(&proto_shared, &request.uri().to_string())
+            })
+            .with_ipc_handler(move |request| {
+                if let Some(event) = parse_ipc(request.body()) {
+                    let _ = ipc_proxy.send_event(event);
+                }
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = title_proxy.send_event(UserEvent::Title(id, title));
+            })
+            .with_on_page_load_handler(move |event, url| {
+                let _ = load_proxy.send_event(UserEvent::Load {
+                    id,
+                    finished: matches!(event, PageLoadEvent::Finished),
+                    url,
+                });
+            })
+            .with_new_window_req_handler(move |url, _features| {
+                // window.open() and target=_blank open a Quakon tab.
+                let _ = open_proxy.send_event(UserEvent::OpenTab(url));
+                wry::NewWindowResponse::Deny
+            })
+            .with_download_completed_handler(move |url, path, ok| {
+                note_download_loose(&download_shared, url, path, ok);
+            })
+            // The page owns the keyboard, so keystrokes must not become
+            // Edge-like browser shortcuts inside it — the injected script
+            // turns the ones Quakon cares about into actions instead.
+            .with_bounds(bounds)
+            .with_visible(false)
+            .with_focused(false);
+
+        let builder = platform_tweaks(builder);
+
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            builder.with_browser_accelerator_keys(false)
+        };
+
+        let webview = builder
+            .build_as_child(&*window)
+            .map_err(|e| format!("Could not create the page view: {e}"))?;
+        drop(context);
+
+        // A tab opened while the session is zoomed starts at the same zoom.
+        let zoom = app.borrow().zoom;
+        if (zoom - 1.0).abs() > f64::EPSILON {
+            let _ = webview.zoom(zoom);
+        }
+
+        {
+            let mut app = app.borrow_mut();
+            app.tabs.push(Tab {
+                id,
+                webview,
+                title: String::new(),
+                url: url.to_string(),
+            });
+        }
+        activate(app, id);
+        Ok(id)
+    }
+
+    /// Show tab `id` and bring the chrome in step.
+    fn activate(app: &Rc<RefCell<App>>, id: usize) {
+        {
+            let mut app = app.borrow_mut();
+            if !app.tabs.iter().any(|tab| tab.id == id) {
+                return;
+            }
+            app.active = Some(id);
+            let menu_open = app.menu_open;
+            for tab in &app.tabs {
+                let _ = tab.webview.set_visible(!menu_open && tab.id == id);
+            }
+            if let Some(tab) = app.active_tab() {
+                let _ = tab.webview.focus();
+            }
+        }
+        push_state(app);
+    }
+
+    /// Close tab `id`, choosing a neighbour — or a fresh tab — to show next.
+    fn close_tab(app: &Rc<RefCell<App>>, id: usize) {
+        let (was_active, empty, next) = {
+            let mut app = app.borrow_mut();
+            let Some(index) = app.tabs.iter().position(|tab| tab.id == id) else {
+                return;
+            };
+            let was_active = app.active == Some(id);
+            let tab = app.tabs.remove(index);
+
+            // Remember the tab so Ctrl+Shift+T can bring it back.
+            if !tab.url.is_empty()
+                && tab.url != "about:blank"
+                && !state::is_internal(&tab.url)
+            {
+                app.closed.push(tab.url.clone());
+                if app.closed.len() > 25 {
+                    app.closed.remove(0);
+                }
+            }
+
+            let empty = app.tabs.is_empty();
+            if was_active {
+                app.active = None;
+            }
+            let next = if was_active && !empty {
+                Some(app.tabs[index.min(app.tabs.len() - 1)].id)
+            } else {
+                None
+            };
+            (was_active, empty, next)
+        };
+
+        if empty {
+            let target = app.borrow().shared.new_tab_url();
+            let _ = create_tab(app, &target);
+            return;
+        }
+
+        if was_active {
+            if let Some(id) = next {
+                activate(app, id);
+            }
+        } else {
+            push_state(app);
+        }
+    }
+
+    /// Load `url` in the active tab, or in a new one if there is none.
+    fn load_in_tab(app: &Rc<RefCell<App>>, url: &str) {
+        let target = state::native_url(url);
+        let loaded = {
+            let app = app.borrow();
+            match app.active_tab() {
+                Some(tab) => {
+                    let _ = tab.webview.load_url(&target);
+                    let _ = tab.webview.focus();
+                    true
+                }
+                None => false,
+            }
+        };
+        if !loaded {
+            let _ = create_tab(app, url);
+        }
+    }
+
+    /// Run `f` with the active page view, if there is one.
+    fn with_active<F: FnOnce(&WebView)>(app: &Rc<RefCell<App>>, f: F) {
+        let app = app.borrow();
+        if let Some(tab) = app.active_tab() {
+            f(&tab.webview);
+        }
+    }
+
+    /// Push the active tab's state into the chrome.
+    fn push_state(app: &Rc<RefCell<App>>) {
+        let state = {
+            let app = app.borrow();
+            app.shared.set_tab_count(app.tabs.len());
+
+            let tabs: Vec<serde_json::Value> = app
+                .tabs
+                .iter()
+                .map(|tab| {
+                    let label = tab.strip_label();
+                    json!({
+                        "id": tab.id,
+                        "label": label,
+                        "badge": tab_badge(&label),
+                        "active": app.active == Some(tab.id),
+                        "url": tab.url,
+                    })
+                })
+                .collect();
+
+            let active = app.active_tab();
+            let url = active.map(|tab| tab.url.clone()).unwrap_or_default();
+            let title = active.map(|tab| tab.title.clone()).unwrap_or_default();
+            let window_title = if title.trim().is_empty() {
+                "Quakon".to_string()
+            } else {
+                format!("{title} — Quakon")
+            };
+            app.window.set_title(&window_title);
+
+            json!({
+                "tabs": tabs,
+                "url": url,
+                "bookmarked": !url.is_empty() && app.shared.is_bookmarked(&url),
+                "window_title": window_title,
+            })
+        };
+
+        let script = format!("if (window.quakon) window.quakon.update({state});");
+        if let Err(error) = app.borrow().chrome.evaluate_script(&script) {
+            log::debug!("Could not update the chrome: {error}");
+        }
+    }
+
+    /// Recompute every view's bounds after a resize or DPI change.
+    fn relayout(app: &Rc<RefCell<App>>) {
+        let app = app.borrow();
+        let width = app.size.width.max(1);
+        let height = app.size.height.max(1);
+        let chrome_h = chrome_height(app.scale).min(height);
+
+        let chrome_rect = if app.menu_open {
+            rect(0, 0, width, height)
+        } else {
+            rect(0, 0, width, chrome_h)
+        };
+        let _ = app.chrome.set_bounds(chrome_rect);
+
+        let page_rect = rect(0, chrome_h as i32, width, height - chrome_h);
+        for tab in &app.tabs {
+            let _ = tab.webview.set_bounds(page_rect);
+        }
+    }
+
+    /// Show or hide the menus, growing the chrome over the page area.
+    ///
+    /// App webviews are real native children, so a dropdown cannot paint over
+    /// them. Growing the chrome strip and hiding the page gives the menus the
+    /// whole window to open into, with none of the z-order trouble.
+    fn set_menu(app: &Rc<RefCell<App>>, open: bool) {
+        {
+            let mut app = app.borrow_mut();
+            if app.menu_open == open {
+                return;
+            }
+            app.menu_open = open;
+            let active = app.active;
+            for tab in &app.tabs {
+                let _ = tab
+                    .webview
+                    .set_visible(!open && Some(tab.id) == active);
+            }
+            let script = if open {
+                "if (window.quakon) window.quakon.setExpanded(true);"
+            } else {
+                "if (window.quakon) window.quakon.setExpanded(false);"
+            };
+            let _ = app.chrome.evaluate_script(script);
+        }
+        relayout(app);
+
+        if !open {
+            with_active(app, |view| {
+                let _ = view.focus();
+            });
+        }
+    }
+
+    /// Carry out one [`Action`]. Every entry point ends up here.
+    fn perform_action(app: &Rc<RefCell<App>>, action: Action, control_flow: &mut ControlFlow) {
+        match action {
+            Action::NewTab => {
+                let target = app.borrow().shared.new_tab_url();
+                let _ = create_tab(app, &target);
+            }
+            Action::CloseTab => {
+                if let Some(id) = app.borrow().active {
+                    close_tab(app, id);
+                }
+            }
+            Action::ReopenTab => {
+                let url = app.borrow_mut().closed.pop();
+                if let Some(url) = url {
+                    let _ = create_tab(app, &url);
+                }
+            }
+            Action::Quit => {
+                app.borrow().shared.save();
+                *control_flow = ControlFlow::Exit;
+            }
+            Action::Settings => load_in_tab(app, state::INTERNAL_SETTINGS),
+            Action::History => load_in_tab(app, state::INTERNAL_HISTORY),
+            Action::Bookmarks => load_in_tab(app, state::INTERNAL_BOOKMARKS),
+            Action::Downloads => load_in_tab(app, state::INTERNAL_DOWNLOADS),
+            Action::About => load_in_tab(app, state::INTERNAL_ABOUT),
+            Action::Home => {
+                let target = app.borrow().shared.lock_store().settings.homepage.clone();
+                load_in_tab(app, &target);
+            }
+            Action::Back => with_active(app, |view| {
+                let _ = view.go_back();
+            }),
+            Action::Forward => with_active(app, |view| {
+                let _ = view.go_forward();
+            }),
+            Action::Reload => with_active(app, |view| {
+                let _ = view.reload();
+            }),
+            Action::FocusAddress => {
+                let app = app.borrow();
+                let _ = app.chrome.focus();
+                let _ = app
+                    .chrome
+                    .evaluate_script("if (window.quakon) window.quakon.focusAddress();");
+            }
+            Action::ToggleBookmark => toggle_bookmark(app),
+            Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
+                let next = {
+                    let mut app = app.borrow_mut();
+                    app.zoom = match action {
+                        Action::ZoomIn => (app.zoom * 1.1).min(3.0),
+                        Action::ZoomOut => (app.zoom / 1.1).max(0.4),
+                        _ => 1.0,
+                    };
+                    app.zoom
+                };
+                with_active(app, |view| {
+                    let _ = view.zoom(next);
+                });
+            }
+            Action::FullScreen => {
+                let now = {
+                    let mut app = app.borrow_mut();
+                    app.fullscreen = !app.fullscreen;
+                    app.fullscreen
+                };
+                let window = Rc::clone(&app.borrow().window);
+                window.set_fullscreen(if now {
+                    Some(Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
+            }
+            Action::DevTools => with_active(app, |view| view.open_devtools()),
+        }
+    }
+
+    /// Bookmark or un-bookmark the active page.
+    fn toggle_bookmark(app: &Rc<RefCell<App>>) {
+        let (url, title) = {
+            let app = app.borrow();
+            match app.active_tab() {
+                Some(tab) => (tab.url.clone(), tab.title.clone()),
+                None => return,
+            }
+        };
+        if url.is_empty() || state::is_internal(&url) {
+            return;
+        }
+        let title = if title.trim().is_empty() {
+            url.clone()
+        } else {
+            title
+        };
+        {
+            let app = app.borrow();
+            app.shared.lock_store().toggle_bookmark(&url, &title);
+            app.shared.save();
+        }
+        push_state(app);
+    }
+
+    /// Perform one event posted by a callback or the chrome.
+    fn handle(app: &Rc<RefCell<App>>, event: UserEvent, control_flow: &mut ControlFlow) {
+        match event {
+            UserEvent::Action(action) => perform_action(app, action, control_flow),
+            UserEvent::Navigate(text) => {
+                let engine = app.borrow().shared.lock_store().settings.search_engine;
+                let target = state::resolve_input(&text, engine);
+                load_in_tab(app, &target);
+            }
+            UserEvent::Activate(id) => activate(app, id),
+            UserEvent::Close(id) => close_tab(app, id),
+            UserEvent::Menu(open) => set_menu(app, open),
+            UserEvent::FocusPage => with_active(app, |view| {
+                let _ = view.focus();
+            }),
+            UserEvent::Ready => push_state(app),
+            UserEvent::OpenTab(url) => {
+                let _ = create_tab(app, &url);
+            }
+            UserEvent::Title(id, title) => {
+                let url = {
+                    let mut app = app.borrow_mut();
+                    match app.tabs.iter_mut().find(|tab| tab.id == id) {
+                        Some(tab) => {
+                            tab.title = title.clone();
+                            tab.url.clone()
+                        }
+                        None => return,
+                    }
+                };
+                app.borrow().shared.retitle(&url, &title);
+                push_state(app);
+            }
+            UserEvent::Load {
+                id,
+                finished,
+                url,
+            } => {
+                let url = state::logical_url(&url);
+                let title = {
+                    let mut app = app.borrow_mut();
+                    match app.tabs.iter_mut().find(|tab| tab.id == id) {
+                        Some(tab) => {
+                            tab.url = url.clone();
+                            if !finished {
+                                tab.title.clear();
+                            }
+                            tab.title.clone()
+                        }
+                        None => return,
+                    }
+                };
+                if finished {
+                    app.borrow().shared.record_visit(&url, &title);
+                }
+                push_state(app);
+            }
+            UserEvent::ReloadSettings => {
+                // A check or download finished while a settings page was open.
+                for tab in &app.borrow().tabs {
+                    if pages::canonical_route(&tab.url)
+                        .eq_ignore_ascii_case(state::INTERNAL_SETTINGS)
+                    {
+                        let _ = tab.webview.evaluate_script("location.reload()");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decode a message from the chrome or a page's shortcut script.
+    fn parse_ipc(body: &str) -> Option<UserEvent> {
+        let message: serde_json::Value = serde_json::from_str(body).ok()?;
+        let command = message.get("cmd")?.as_str()?;
+        match command {
+            "action" => Action::from_key(message.get("action")?.as_str()?).map(UserEvent::Action),
+            "navigate" => Some(UserEvent::Navigate(
+                message.get("text")?.as_str()?.to_string(),
+            )),
+            "activate" => Some(UserEvent::Activate(message.get("id")?.as_u64()? as usize)),
+            "close" => Some(UserEvent::Close(message.get("id")?.as_u64()? as usize)),
+            "menu" => Some(UserEvent::Menu(message.get("open")?.as_bool()?)),
+            "focus-page" => Some(UserEvent::FocusPage),
+            "ready" => Some(UserEvent::Ready),
+            _ => None,
+        }
+    }
+
+    /// Record a finished download, even when the engine cannot say where the
+    /// file went (macOS never reports the path).
+    fn note_download_loose(
+        shared: &Arc<Shared>,
+        url: String,
+        path: Option<PathBuf>,
+        ok: bool,
+    ) {
+        if !ok {
+            return;
+        }
+        match path {
+            Some(path) => note_download(shared, url, Some(path), ok),
+            None => shared.lock_downloads().push(DownloadRow {
+                url,
+                path: String::new(),
+                bytes: 0,
+                done: true,
+            }),
+        }
+    }
+
+    /// One-letter badge for a tab, taken from its label.
+    fn tab_badge(label: &str) -> String {
+        label
+            .trim()
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('•')
+            .to_uppercase()
+            .to_string()
     }
 }
 
@@ -1642,8 +2708,8 @@ pub use platform::run;
 mod tests {
     use super::*;
 
-    fn shared() -> Shared {
-        Shared::new(Store::default())
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared::new(Store::default()))
     }
 
     #[test]
