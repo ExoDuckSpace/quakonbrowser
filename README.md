@@ -1,4 +1,4 @@
-# 🦀 Quackon Browser
+# 🦀 Quakon Browser
 <div align="center">
 <br>
 
@@ -16,7 +16,7 @@
 
 A tiny browser experiment with a big duck-shaped personality.
 
-**Quackon** is built with [Rust](https://www.rust-lang.org/). It brings together tabs, an address bar, and simple navigation controls, and is the perfect everyday alternative to Chrome, Firefox, Vivaldi and Brave.
+**Quakon** is built with [Rust](https://www.rust-lang.org/). It brings together tabs, an address bar, and simple navigation controls, and is the perfect everyday alternative to Chrome, Firefox, Vivaldi and Brave.
 
 > 🧪 A playful project for exploring browser development—not a replacement for Firefox or Chromium.
 
@@ -37,15 +37,15 @@ A tiny browser experiment with a big duck-shaped personality.
 - 🪟 **Windows support** — tao + WebView2
 - 🍎 **macOS support** — tao + WKWebView
 
-## 🖼️ A peek at Quackon
+## 🖼️ A peek at Quakon
 
 Place a screenshot at `docs/screenshot.png` to show the browser here:
 
-![Quackon Browser screenshot](docs/screenshot.png)
+![Quakon Browser screenshot](docs/screenshot.png)
 
 ## ⚠️ Current limitations
 
-Quackon is an **early prototype**. Expect a small feature set and rough edges—it’s an experiment, not a full-featured daily browser.
+Quakon is an **early prototype**. Expect a small feature set and rough edges—it’s an experiment, not a full-featured daily browser.
 
 - **Ad blocking is Linux-only.** The ruleset uses WebKitGTK's content-filter
   engine. Windows (WebView2) and macOS (WKWebView) have their own blocking APIs
